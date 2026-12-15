@@ -1,7 +1,9 @@
 import hashlib
 import struct
+import tempfile
+from pathlib import Path
 import unittest
-from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults
+from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults, blob_hash, verify_blob, BLOBS, PARTITIONS, PARTITION_TARGET
 
 
 def specimen():
@@ -15,6 +17,23 @@ def sign(b):
     b[0x40:0x50]=SALT;b[0x40:0x50]=hashlib.md5(b).digest();return b
 
 class Tests(unittest.TestCase):
+    def test_pinned_partition_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp); link=src/PARTITIONS; target=src/PARTITION_TARGET
+            link.parent.mkdir(parents=True)
+            target.write_bytes(b'fixture')
+            link.symlink_to('../pt_tplink_4m.config')
+            verify_blob(link, BLOBS[PARTITIONS], '../pt_tplink_4m.config')
+            target_hash=blob_hash(target)
+            verify_blob(target, target_hash)
+            target.write_bytes(b'modified')
+            with self.assertRaises(Reject):verify_blob(target, target_hash)
+            link.unlink(); link.symlink_to(target)
+            with self.assertRaises(Reject):verify_blob(link, BLOBS[PARTITIONS], '../pt_tplink_4m.config')
+            link.unlink(); link.write_bytes(b'../pt_tplink_4m.config')
+            with self.assertRaises(Reject):verify_blob(link, BLOBS[PARTITIONS], '../pt_tplink_4m.config')
+            link.unlink(); link.symlink_to('../pt_tplink_4m.config')
+            with self.assertRaises(Reject):verify_blob(link, BLOBS[PARTITIONS])
     def test_valid_structure_only(self):
         self.assertEqual(inspect_image(specimen())['status'],'STATIC_CANDIDATE_NOT_FLASH_APPROVED')
     def test_wrong_revision(self):

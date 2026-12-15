@@ -1,6 +1,13 @@
 name: ASTRA Router Nano - experimental compile
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'nano.py'
+      - 'test_nano.py'
+      - 'build.sh'
+      - '.github/workflows/nano.yml'
 permissions:
   contents: read
 jobs:

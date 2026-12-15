@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -17,9 +18,11 @@ SALT = bytes.fromhex('dcd73aa5c39598fbdcf9e7f40eae4737')
 BOARD_DIR = Path('trunk/configs/boards/TPLINK') / BOARD
 TEMPLATE = Path('trunk/configs/templates/tplink/tl_wr840n-v5.config')
 KERNEL = BOARD_DIR / 'kernel-3.4.x.config'
+PARTITIONS = BOARD_DIR / 'partitions.config'
+PARTITION_TARGET = BOARD_DIR.parent / 'pt_tplink_4m.config'
 BUILD = Path('trunk/build_firmware.sh')
 DEFAULTS = Path('trunk/user/shared/defaults.c')
-BLOBS = {TEMPLATE:'c74339d109d0f7e696eaebdf5c8a4ac722f1251a', KERNEL:'71521a523cea4c4e5128c1af1bf6450455156a0c', BOARD_DIR/'partitions.config':'ffe2789aee9ba250abead095e3657969267c242a', BOARD_DIR/'board.mk':'35c4448cc02934aab2d2d9ed55237a829e13ddaf', BUILD:'b29bfa84101c6e3e6e864cc20ca23b41c1c5bf70', DEFAULTS:'245d70b101753fb44baed1aa21f57e10b16a0a21'}
+BLOBS = {TEMPLATE:'c74339d109d0f7e696eaebdf5c8a4ac722f1251a', KERNEL:'71521a523cea4c4e5128c1af1bf6450455156a0c', PARTITIONS:'ffe2789aee9ba250abead095e3657969267c242a', PARTITION_TARGET:'b7159c27842634069057bfc6e84c4168cf9d7380', BOARD_DIR/'board.mk':'35c4448cc02934aab2d2d9ed55237a829e13ddaf', BUILD:'b29bfa84101c6e3e6e864cc20ca23b41c1c5bf70', DEFAULTS:'245d70b101753fb44baed1aa21f57e10b16a0a21'}
 
 class Reject(ValueError):
     pass
@@ -29,8 +32,16 @@ def require(ok, why):
         raise Reject(why)
 
 def blob_hash(path):
-    data = path.read_bytes()
+    # Git stores symlink target bytes, not the contents of the referred file.
+    data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
     return hashlib.sha1(f'blob {len(data)}\0'.encode()+data).hexdigest()
+
+def verify_blob(path, expected, link_target=None):
+    if link_target is None:
+        require(path.is_file() and not path.is_symlink(), f'expected regular source file: {path}')
+    else:
+        require(path.is_symlink() and os.readlink(path)==link_target, f'wrong source symlink: {path}')
+    require(blob_hash(path)==expected, f'wrong source blob: {path}')
 
 def values(text):
     found = {}
@@ -93,7 +104,7 @@ def prepare(src, profile):
     require(subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD'],text=True).strip()==PIN,'source commit mismatch')
     require(not subprocess.check_output(['git','-C',str(src),'status','--porcelain'],text=True).strip(),'source checkout not clean')
     for rel,h in BLOBS.items():
-        require(blob_hash(src/rel)==h,f'wrong source blob: {rel}')
+        verify_blob(src/rel, h, '../pt_tplink_4m.config' if rel==PARTITIONS else None)
     p=(src/BOARD_DIR/'partitions.config').read_text()
     require(re.search(r'"Firmware",\s*offset:\s*0x20000,\s*size:\s*0x3B0000,',p,re.I),'wrong flash partition layout')
     b=(src/BOARD_DIR/'board.mk').read_text()
