@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""ASTRA Router Nano: source preparation and offline checks; never flashes devices."""
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import struct
+import subprocess
+from pathlib import Path
+
+PIN = '44e2dab65eb2ad78bea78a2adce7040fd8a3d22a'
+BOARD = 'TL_WR840N-V5'
+MAX = 0x3b0000
+DECLARED = 0x3d0000
+SALT = bytes.fromhex('dcd73aa5c39598fbdcf9e7f40eae4737')
+BOARD_DIR = Path('trunk/configs/boards/TPLINK') / BOARD
+TEMPLATE = Path('trunk/configs/templates/tplink/tl_wr840n-v5.config')
+KERNEL = BOARD_DIR / 'kernel-3.4.x.config'
+BUILD = Path('trunk/build_firmware.sh')
+DEFAULTS = Path('trunk/user/shared/defaults.c')
+BLOBS = {TEMPLATE:'c74339d109d0f7e696eaebdf5c8a4ac722f1251a', KERNEL:'71521a523cea4c4e5128c1af1bf6450455156a0c', BOARD_DIR/'partitions.config':'ffe2789aee9ba250abead095e3657969267c242a', BOARD_DIR/'board.mk':'35c4448cc02934aab2d2d9ed55237a829e13ddaf', BUILD:'b29bfa84101c6e3e6e864cc20ca23b41c1c5bf70', DEFAULTS:'245d70b101753fb44baed1aa21f57e10b16a0a21'}
+
+class Reject(ValueError):
+    pass
+
+def require(ok, why):
+    if not ok:
+        raise Reject(why)
+
+def blob_hash(path):
+    data = path.read_bytes()
+    return hashlib.sha1(f'blob {len(data)}\0'.encode()+data).hexdigest()
+
+def values(text):
+    found = {}
+    for line in text.splitlines():
+        m = re.fullmatch(r'(CONFIG_\w+)=(.*)', line)
+        n = re.fullmatch(r'# (CONFIG_\w+) is not set', line)
+        commented = re.fullmatch(r'#\s*(CONFIG_\w+)=.*', line)
+        if m:
+            found[m[1]] = m[2].strip('"')
+        elif n:
+            found[n[1]] = 'n'
+        elif commented:
+            found.setdefault(commented[1], 'n')
+    return found
+
+def edit(text, overrides, kernel=False):
+    names = set(overrides)
+    lines = []
+    for line in text.splitlines():
+        m = re.match(r'^(?:#\s*)?(CONFIG_\w+)(?:=| is not set$)', line)
+        if m and m[1] in names:
+            continue
+        lines.append(line)
+    lines += ['', '# ASTRA Nano overrides']
+    lines += [f'# {k} is not set' if kernel and v == 'n' else f'{k}={v}' for k,v in overrides.items()]
+    return '\n'.join(lines)+'\n'
+
+def configs(template, kernel, profile):
+    v = values(template)
+    require(v.get('CONFIG_VENDOR')=='TPLINK' and v.get('CONFIG_PRODUCT')=='MT7628' and v.get('CONFIG_FIRMWARE_PRODUCT_ID')==BOARD and v.get('CONFIG_FIRMWARE_WIFI2_DRIVER')=='4.0', 'wrong product or Wi-Fi driver')
+    # Retain board-specific defaults; remove all listed optional userland features.
+    f = {k:'n' for k in v if k.startswith('CONFIG_FIRMWARE_INCLUDE_')}
+    f.update({'CONFIG_FIRMWARE_INCLUDE_QOS':'y','CONFIG_FIRMWARE_INCLUDE_IFB':'y',
+              'CONFIG_FIRMWARE_INCLUDE_DROPBEAR':'y','CONFIG_FIRMWARE_ENABLE_IPV6':'y',
+              'CONFIG_FIRMWARE_INCLUDE_SHORTCUT_FE':'n','CONFIG_FIRMWARE_CPU_SLEEP':'n',
+              'CONFIG_CC_OPTIMIZE_FOR_SIZE':'y','CONFIG_FIRMWARE_ENABLE_USB':'n',
+              'CONFIG_FIRMWARE_INCLUDE_OPENSSH':'n','CONFIG_FIRMWARE_INCLUDE_IPSET':'n'})
+    k = {'CONFIG_NET_SCHED':'y','CONFIG_NET_SCH_CAKE':'y' if profile=='cake' else 'n',
+         'CONFIG_NET_SCH_FQ_CODEL':'y','CONFIG_NET_SCH_CODEL':'y','CONFIG_NET_SCH_HTB':'y',
+         'CONFIG_NET_SCH_TBF':'y','CONFIG_NET_SCH_INGRESS':'y','CONFIG_NET_CLS':'y',
+         'CONFIG_NET_CLS_U32':'y','CONFIG_NET_CLS_ACT':'y','CONFIG_NET_ACT_MIRRED':'y',
+         'CONFIG_IFB':'y','CONFIG_SHORTCUT_FE':'n'}
+    # Keep other board-specific kernel flags unchanged.
+    return edit(template,f),edit(kernel,k,True)
+
+def harden_defaults(text):
+    def set_key(src, key, target, expected):
+        pat = r'(\{\s*"'+re.escape(key)+r'"\s*,\s*")([^"\n]+)("\s*\})'
+        hits = list(re.finditer(pat,src))
+        require([m[2] for m in hits]==expected,f'unexpected defaults for {key}')
+        return re.sub(pat,lambda m:m[1]+target+m[3],src)
+    # net.c is_hwnat_allow(): 2 (not 0) disables HW NAT.
+    text=set_key(text,'hw_nat_mode','2',['4','1'])
+    text=set_key(text,'upnp_enable_x','0',['1'])
+    for key, target in [('fw_enable_x','1'),('misc_http_x','0'),('https_wopen','0'),('sshd_wopen','0'),('sshd_enable','0'),('sw_nat_mode','0'),('sfe_enable','0')]:
+        text=set_key(text,key,target,[target])
+    return text
+
+def prepare(src, profile):
+    require(subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD'],text=True).strip()==PIN,'source commit mismatch')
+    require(not subprocess.check_output(['git','-C',str(src),'status','--porcelain'],text=True).strip(),'source checkout not clean')
+    for rel,h in BLOBS.items():
+        require(blob_hash(src/rel)==h,f'wrong source blob: {rel}')
+    p=(src/BOARD_DIR/'partitions.config').read_text()
+    require(re.search(r'"Firmware",\s*offset:\s*0x20000,\s*size:\s*0x3B0000,',p,re.I),'wrong flash partition layout')
+    b=(src/BOARD_DIR/'board.mk').read_text()
+    for item in ['TPLINK_HWID=0x08400005','TPLINK_HWREV=0x1','TPLINK_HWREVADD=0x5','TPLINK_FLASHLAYOUT=4Mmtk','TPLINK_HVERSION=3']:
+        require(item in b.splitlines(),f'board mismatch: {item}')
+    fw,kr=configs((src/TEMPLATE).read_text(),(src/KERNEL).read_text(),profile)
+    (src/'trunk/.config').write_text(fw)
+    (src/KERNEL).write_text(kr)
+    # The original script does not propagate a failed make dep.
+    path=src/BUILD
+    old=path.read_text(); require(old.count('\nmake dep\n')==1,'unexpected build script')
+    path.write_text(old.replace('\nmake dep\n','\nmake dep || exit 1\n'))
+    defaults=src/DEFAULTS
+    defaults.write_text(harden_defaults(defaults.read_text()))
+    print(f'Prepared {BOARD} {profile} from {PIN}; build and flash unverified.')
+
+def inspect_image(data):
+    require(512 < len(data) <= MAX,'file too large or too short for Firmware partition')
+    require(data[:4] == b'\x03\x00\x00\x00','not TP-Link V3 header')
+    require(struct.unpack_from('>III',data,0x34)==(0x08400005,1,5),'wrong hardware ID/revision; RU rejected')
+    total,ko,kl,ro,rl,bo,bl=struct.unpack_from('>7I',data,0x70)
+    require(total==DECLARED,'unexpected declared flash-layout length')
+    require(bo==0 and bl==0,'bootloader-containing image rejected')
+    require(ko==512 and kl>0 and ko+kl<=ro and rl>0 and ro+rl<=len(data),'invalid kernel/rootfs ranges')
+    require(data[ro:ro+4]==b'hsqs','not little-endian SquashFS')
+    require(data[0x8c:0x8e]==b'\x55\xaa' and data[0x90]==0xa5,'invalid header markers')
+    signed=data[:0x40]+SALT+data[0x50:]
+    require(hashlib.md5(signed).digest()==data[0x40:0x50],'TP-Link header checksum mismatch')
+    return {'bytes':len(data),'partition_bytes':MAX,'remaining_bytes':MAX-len(data),'declared_header_length':total,'kernel_offset':ko,'kernel_bytes':kl,'rootfs_offset':ro,'rootfs_bytes':rl,'sha256':hashlib.sha256(data).hexdigest(),'hardware_id':'0x08400005','hardware_revision':'0x1','status':'STATIC_CANDIDATE_NOT_FLASH_APPROVED'}
+
+def verify(src, profile, out):
+    trunk=src/'trunk'
+    fw=values((trunk/'.config').read_text()); k=values((trunk/'linux-3.4.x/.config').read_text())
+    require(fw.get('CONFIG_FIRMWARE_PRODUCT_ID')==BOARD,'final build product mismatch')
+    for key in ('QOS','IFB','DROPBEAR'):
+        require(fw.get('CONFIG_FIRMWARE_INCLUDE_'+key)=='y',f'missing build flag {key}')
+    for key in ('NET_SCHED','NET_SCH_FQ_CODEL','NET_SCH_HTB','NET_SCH_TBF','NET_SCH_INGRESS','NET_CLS_U32','NET_CLS_ACT','NET_ACT_MIRRED','IFB'):
+        require(k.get('CONFIG_'+key)=='y',f'final kernel config lacks {key}')
+    require(k.get('CONFIG_NET_SCH_CAKE','n')==('y' if profile=='cake' else 'n'),'wrong CAKE config')
+    require(fw.get('CONFIG_FIRMWARE_INCLUDE_SHORTCUT_FE')=='n' and k.get('CONFIG_SHORTCUT_FE','n')=='n','shortcut forwarding enabled')
+    d=(src/DEFAULTS).read_text()
+    for key, wanted, count in [('hw_nat_mode','2',2),('upnp_enable_x','0',1),('fw_enable_x','1',1),('misc_http_x','0',1),('https_wopen','0',1),('sshd_wopen','0',1),('sshd_enable','0',1)]:
+        require(re.findall(r'\{\s*"'+re.escape(key)+r'"\s*,\s*"([^"\n]+)"\s*\}',d)==[wanted]*count, f'wrong final source defaults: {key}')
+    tc=trunk/'romfs/bin/tc'; require(tc.is_file(),'tc missing from rootfs')
+    elf=tc.read_bytes()[:20]
+    require(elf[:6]==b'\x7fELF\x01\x01' and len(elf)>=20 and struct.unpack_from('<H',elf,18)[0]==8,'tc is not 32-bit little-endian MIPS ELF')
+    for name in ('dropbear','dnsmasq','httpd','iptables'):
+        require(any(x.is_file() or x.is_symlink() for x in (trunk/'romfs').rglob(name)),f'{name} missing from rootfs')
+    candidates=list((trunk/'images').glob('*.bin'))
+    require(len(candidates)==1,'expected exactly one .bin image; no guessing')
+    report=inspect_image(candidates[0].read_bytes())
+    report.update({'source_commit':PIN,'board':BOARD,'profile':profile,'note':'Static structure only; stock updater acceptance, boot, security, recovery and performance not verified.'})
+    out.mkdir(parents=True,exist_ok=False)
+    shutil.copyfile(candidates[0],out/'EXPERIMENTAL-NOT-FLASH-APPROVED.bin')
+    shutil.copyfile(trunk/'.config',out/'firmware.config')
+    shutil.copyfile(trunk/'linux-3.4.x/.config',out/'kernel.config')
+    (out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+    print(json.dumps(report,indent=2))
+
+def main():
+    ap=argparse.ArgumentParser(); ap.add_argument('command',choices=['prepare','verify','inspect']); ap.add_argument('path',type=Path); ap.add_argument('--profile',choices=['cake','fq'],default='cake'); ap.add_argument('--out',type=Path)
+    a=ap.parse_args()
+    try:
+        if a.command=='prepare':prepare(a.path.resolve(),a.profile)
+        elif a.command=='verify':
+            require(a.out is not None,'--out required');verify(a.path.resolve(),a.profile,a.out)
+        else: print(json.dumps(inspect_image(a.path.read_bytes()),indent=2))
+    except (Reject,OSError,subprocess.CalledProcessError) as e:
+        ap.exit(1,f'REJECTED: {e}\n')
+if __name__=='__main__':main()
