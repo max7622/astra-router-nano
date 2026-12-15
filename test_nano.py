@@ -4,7 +4,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 import unittest
-from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults, blob_hash, verify_blob, BLOBS, PARTITIONS, PARTITION_TARGET, KERNEL, KERNEL_TARGET, HWREV, fix_inadyn_ssl
+from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults, blob_hash, verify_blob, BLOBS, PARTITIONS, PARTITION_TARGET, KERNEL, KERNEL_TARGET, HWREV, fix_inadyn_ssl, verify_rootfs, ROOTFS_ELFS, ROOTFS_LINKS
 
 
 def specimen():
@@ -43,6 +43,33 @@ class Tests(unittest.TestCase):
             actual=subprocess.check_output(['make','-s','-f','-','CONFIG_FIRMWARE_INCLUDE_DDNS_SSL='+value],input=fixed,text=True).strip()
             self.assertEqual(actual,expected)
         with self.assertRaises(Reject):fix_inadyn_ssl('changed source')
+    def test_packed_rootfs_multicall_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            elf=bytearray(64); elf[:6]=b'\x7fELF\x01\x01'; struct.pack_into('<H',elf,18,8)
+            for rel in ROOTFS_ELFS:
+                p=root/rel; p.parent.mkdir(parents=True,exist_ok=True)
+                p.write_bytes(elf); p.chmod(0o755)
+            for rel,target in ROOTFS_LINKS.items():
+                (root/rel).symlink_to(target)
+            evidence=verify_rootfs(root)
+            self.assertEqual(evidence['usr/sbin/dropbear']['link'],'/usr/bin/dropbearmulti')
+            self.assertEqual(evidence['bin/iptables']['link'],'xtables-legacy-multi')
+            link=root/'usr/sbin/dropbear'
+            link.unlink()
+            with self.assertRaises(Reject):verify_rootfs(root)
+            link.symlink_to('/usr/bin/missing')
+            with self.assertRaises(Reject):verify_rootfs(root)
+            link.unlink(); link.symlink_to('/usr/bin/dropbearmulti')
+            binary=root/'usr/bin/dropbearmulti'
+            binary.unlink()
+            with self.assertRaises(Reject):verify_rootfs(root)
+            binary.write_bytes(b'not MIPS ELF'); binary.chmod(0o755)
+            with self.assertRaises(Reject):verify_rootfs(root)
+            binary.write_bytes(elf); binary.chmod(0o644)
+            with self.assertRaises(Reject):verify_rootfs(root)
+            binary.chmod(0o755)
+            self.assertEqual(verify_rootfs(root),evidence)
     def test_valid_structure_only(self):
         self.assertEqual(inspect_image(specimen())['status'],'STATIC_CANDIDATE_NOT_FLASH_APPROVED')
     def test_wrong_revision(self):

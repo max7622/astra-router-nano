@@ -8,6 +8,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 
 PIN = '44e2dab65eb2ad78bea78a2adce7040fd8a3d22a'
@@ -148,6 +149,48 @@ def inspect_image(data):
     require(hashlib.md5(signed).digest()==data[0x40:0x50],'TP-Link header checksum mismatch')
     return {'bytes':len(data),'partition_bytes':MAX,'remaining_bytes':MAX-len(data),'declared_header_length':total,'kernel_offset':ko,'kernel_bytes':kl,'rootfs_offset':ro,'rootfs_bytes':rl,'sha256':hashlib.sha256(data).hexdigest(),'hardware_id':'0x08400005','hardware_revision':hex(HWREV),'status':'STATIC_CANDIDATE_NOT_FLASH_APPROVED'}
 
+# Exact paths and link targets come from the pinned component Makefiles.
+ROOTFS_ELFS = ('bin/tc', 'usr/bin/dropbearmulti', 'usr/sbin/dnsmasq',
+               'usr/sbin/httpd', 'bin/xtables-legacy-multi')
+ROOTFS_LINKS = {'usr/sbin/dropbear':'/usr/bin/dropbearmulti',
+                'bin/iptables':'xtables-legacy-multi'}
+
+def verify_rootfs(root):
+    # Do not dereference firmware absolute symlinks on the build host.
+    # Require real parent directories and explicit in-image ELF targets.
+    def entry(rel):
+        path=root
+        for part in Path(rel).parts[:-1]:
+            path=path/part
+            require(path.is_dir() and not path.is_symlink(),f'rootfs parent missing or symlink: {path.relative_to(root)}')
+        return root/rel
+    evidence={}
+    for rel in ROOTFS_ELFS:
+        p=entry(rel)
+        require(p.is_file() and not p.is_symlink(),f'packed rootfs ELF missing: {rel}')
+        require(p.stat().st_mode & 0o111,f'packed rootfs file not executable: {rel}')
+        data=p.read_bytes()
+        require(len(data)>=20 and data[:6]==b'\x7fELF\x01\x01' and struct.unpack_from('<H',data,18)[0]==8,
+                f'packed rootfs not 32-bit little-endian MIPS ELF: {rel}')
+        evidence[rel]={'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+    for rel,target in ROOTFS_LINKS.items():
+        p=entry(rel)
+        require(p.is_symlink() and os.readlink(p)==target,f'packed rootfs link missing or wrong: {rel} -> {target}')
+        evidence[rel]={'link':target}
+    return evidence
+
+def verify_packed_rootfs(data, report, unsquashfs):
+    # Verify the actual header-bounded SquashFS, not a staging-tree glob.
+    require(unsquashfs.is_file(),'pinned build unsquashfs missing')
+    with tempfile.TemporaryDirectory() as tmp:
+        image=Path(tmp)/'rootfs.squashfs'
+        root=Path(tmp)/'root'
+        start=report['rootfs_offset']
+        image.write_bytes(data[start:start+report['rootfs_bytes']])
+        subprocess.run([str(unsquashfs),'-no-progress','-strict-errors','-d',str(root),str(image),
+                        *ROOTFS_ELFS,*ROOTFS_LINKS],check=True)
+        return verify_rootfs(root)
+
 def verify(src, profile, out):
     trunk=src/'trunk'
     fw=values((trunk/'.config').read_text()); k=values((trunk/'linux-3.4.x/.config').read_text())
@@ -164,11 +207,11 @@ def verify(src, profile, out):
     tc=trunk/'romfs/bin/tc'; require(tc.is_file(),'tc missing from rootfs')
     elf=tc.read_bytes()[:20]
     require(elf[:6]==b'\x7fELF\x01\x01' and len(elf)>=20 and struct.unpack_from('<H',elf,18)[0]==8,'tc is not 32-bit little-endian MIPS ELF')
-    for name in ('dropbear','dnsmasq','httpd','iptables'):
-        require(any(x.is_file() or x.is_symlink() for x in (trunk/'romfs').rglob(name)),f'{name} missing from rootfs')
     candidates=list((trunk/'images').glob('*.bin'))
     require(len(candidates)==1,'expected exactly one .bin image; no guessing')
-    report=inspect_image(candidates[0].read_bytes())
+    data=candidates[0].read_bytes()
+    report=inspect_image(data)
+    report['packed_rootfs']=verify_packed_rootfs(data,report,trunk/'tools/mksquashfs_xz/unsquashfs')
     report.update({'source_commit':PIN,'board':BOARD,'profile':profile,'note':'Static structure only; stock updater acceptance, boot, security, recovery and performance not verified.'})
     out.mkdir(parents=True,exist_ok=False)
     shutil.copyfile(candidates[0],out/'EXPERIMENTAL-NOT-FLASH-APPROVED.bin')
