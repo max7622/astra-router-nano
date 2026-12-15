@@ -1,9 +1,10 @@
 import hashlib
 import struct
 import tempfile
+import subprocess
 from pathlib import Path
 import unittest
-from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults, blob_hash, verify_blob, BLOBS, PARTITIONS, PARTITION_TARGET, KERNEL, KERNEL_TARGET, HWREV
+from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults, blob_hash, verify_blob, BLOBS, PARTITIONS, PARTITION_TARGET, KERNEL, KERNEL_TARGET, HWREV, fix_inadyn_ssl
 
 
 def specimen():
@@ -34,6 +35,14 @@ class Tests(unittest.TestCase):
             with self.assertRaises(Reject):verify_blob(link, BLOBS[PARTITIONS], '../pt_tplink_4m.config')
             link.unlink(); link.symlink_to('../pt_tplink_4m.config')
             with self.assertRaises(Reject):verify_blob(link, BLOBS[PARTITIONS])
+    def test_inadyn_ssl_make_semantics(self):
+        expression='$(if $(CONFIG_FIRMWARE_INCLUDE_DDNS_SSL),--enable-openssl,--disable-ssl)'
+        source='all:\n\t@echo '+expression+'\n'
+        fixed=fix_inadyn_ssl(source)
+        for value, expected in [('y','--enable-openssl'),('n','--disable-ssl'),('','--disable-ssl')]:
+            actual=subprocess.check_output(['make','-s','-f','-','CONFIG_FIRMWARE_INCLUDE_DDNS_SSL='+value],input=fixed,text=True).strip()
+            self.assertEqual(actual,expected)
+        with self.assertRaises(Reject):fix_inadyn_ssl('changed source')
     def test_valid_structure_only(self):
         self.assertEqual(inspect_image(specimen())['status'],'STATIC_CANDIDATE_NOT_FLASH_APPROVED')
     def test_wrong_revision(self):

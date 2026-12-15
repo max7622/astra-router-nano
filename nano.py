@@ -24,7 +24,8 @@ PARTITIONS = BOARD_DIR / 'partitions.config'
 PARTITION_TARGET = BOARD_DIR.parent / 'pt_tplink_4m.config'
 BUILD = Path('trunk/build_firmware.sh')
 DEFAULTS = Path('trunk/user/shared/defaults.c')
-BLOBS = {TEMPLATE:'bdb670d5a01c41e6b07f53019651c6ba5bb29542', KERNEL:'337ecd8f828e255f48c0ba975013a12b6a6eff6b', KERNEL_TARGET:'71521a523cea4c4e5128c1af1bf6450455156a0c', PARTITIONS:'ffe2789aee9ba250abead095e3657969267c242a', PARTITION_TARGET:'b7159c27842634069057bfc6e84c4168cf9d7380', BOARD_DIR/'board.mk':'982d7b30bfe09c37c5dbbb31be3b9fd81a3bbab6', BUILD:'b29bfa84101c6e3e6e864cc20ca23b41c1c5bf70', DEFAULTS:'245d70b101753fb44baed1aa21f57e10b16a0a21'}
+INADYN = Path('trunk/user/inadyn/Makefile')
+BLOBS = {TEMPLATE:'bdb670d5a01c41e6b07f53019651c6ba5bb29542', KERNEL:'337ecd8f828e255f48c0ba975013a12b6a6eff6b', KERNEL_TARGET:'71521a523cea4c4e5128c1af1bf6450455156a0c', PARTITIONS:'ffe2789aee9ba250abead095e3657969267c242a', PARTITION_TARGET:'b7159c27842634069057bfc6e84c4168cf9d7380', BOARD_DIR/'board.mk':'982d7b30bfe09c37c5dbbb31be3b9fd81a3bbab6', BUILD:'b29bfa84101c6e3e6e864cc20ca23b41c1c5bf70', DEFAULTS:'245d70b101753fb44baed1aa21f57e10b16a0a21', INADYN:'81128400048d0127834bc85ff5311f02b84e5859'}
 
 class Reject(ValueError):
     pass
@@ -102,6 +103,13 @@ def harden_defaults(text):
         text=set_key(text,key,target,[target])
     return text
 
+def fix_inadyn_ssl(text):
+    # GNU make treats the nonempty string "n" as true in $(if ...).
+    old = '$(if $(CONFIG_FIRMWARE_INCLUDE_DDNS_SSL),--enable-openssl,--disable-ssl)'
+    new = '$(if $(filter y,$(CONFIG_FIRMWARE_INCLUDE_DDNS_SSL)),--enable-openssl,--disable-ssl)'
+    require(text.count(old)==1,'unexpected inadyn SSL expression')
+    return text.replace(old,new)
+
 def prepare(src, profile):
     require(subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD'],text=True).strip()==PIN,'source commit mismatch')
     require(not subprocess.check_output(['git','-C',str(src),'status','--porcelain'],text=True).strip(),'source checkout not clean')
@@ -122,6 +130,8 @@ def prepare(src, profile):
     path.write_text(old.replace('\nmake dep\n','\nmake dep || exit 1\n'))
     defaults=src/DEFAULTS
     defaults.write_text(harden_defaults(defaults.read_text()))
+    inadyn=src/INADYN
+    inadyn.write_text(fix_inadyn_ssl(inadyn.read_text()))
     print(f'Prepared {BOARD} {profile} from {PIN}; build and flash unverified.')
 
 def inspect_image(data):
