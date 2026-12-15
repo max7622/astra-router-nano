@@ -11,18 +11,20 @@ import subprocess
 from pathlib import Path
 
 PIN = '44e2dab65eb2ad78bea78a2adce7040fd8a3d22a'
-BOARD = 'TL_WR840N-V5'
+BOARD = 'TL_WR840N-V5_RU'
+HWREV = 0x283
 MAX = 0x3b0000
 DECLARED = 0x3d0000
 SALT = bytes.fromhex('dcd73aa5c39598fbdcf9e7f40eae4737')
 BOARD_DIR = Path('trunk/configs/boards/TPLINK') / BOARD
-TEMPLATE = Path('trunk/configs/templates/tplink/tl_wr840n-v5.config')
+TEMPLATE = Path('trunk/configs/templates/tplink/tl_wr840n-v5_ru.config')
 KERNEL = BOARD_DIR / 'kernel-3.4.x.config'
+KERNEL_TARGET = BOARD_DIR.parent / 'TL_WR840N-V5/kernel-3.4.x.config'
 PARTITIONS = BOARD_DIR / 'partitions.config'
 PARTITION_TARGET = BOARD_DIR.parent / 'pt_tplink_4m.config'
 BUILD = Path('trunk/build_firmware.sh')
 DEFAULTS = Path('trunk/user/shared/defaults.c')
-BLOBS = {TEMPLATE:'c74339d109d0f7e696eaebdf5c8a4ac722f1251a', KERNEL:'71521a523cea4c4e5128c1af1bf6450455156a0c', PARTITIONS:'ffe2789aee9ba250abead095e3657969267c242a', PARTITION_TARGET:'b7159c27842634069057bfc6e84c4168cf9d7380', BOARD_DIR/'board.mk':'35c4448cc02934aab2d2d9ed55237a829e13ddaf', BUILD:'b29bfa84101c6e3e6e864cc20ca23b41c1c5bf70', DEFAULTS:'245d70b101753fb44baed1aa21f57e10b16a0a21'}
+BLOBS = {TEMPLATE:'bdb670d5a01c41e6b07f53019651c6ba5bb29542', KERNEL:'337ecd8f828e255f48c0ba975013a12b6a6eff6b', KERNEL_TARGET:'71521a523cea4c4e5128c1af1bf6450455156a0c', PARTITIONS:'ffe2789aee9ba250abead095e3657969267c242a', PARTITION_TARGET:'b7159c27842634069057bfc6e84c4168cf9d7380', BOARD_DIR/'board.mk':'982d7b30bfe09c37c5dbbb31be3b9fd81a3bbab6', BUILD:'b29bfa84101c6e3e6e864cc20ca23b41c1c5bf70', DEFAULTS:'245d70b101753fb44baed1aa21f57e10b16a0a21'}
 
 class Reject(ValueError):
     pass
@@ -103,16 +105,17 @@ def harden_defaults(text):
 def prepare(src, profile):
     require(subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD'],text=True).strip()==PIN,'source commit mismatch')
     require(not subprocess.check_output(['git','-C',str(src),'status','--porcelain'],text=True).strip(),'source checkout not clean')
+    links = {PARTITIONS:'../pt_tplink_4m.config', KERNEL:'../TL_WR840N-V5/kernel-3.4.x.config'}
     for rel,h in BLOBS.items():
-        verify_blob(src/rel, h, '../pt_tplink_4m.config' if rel==PARTITIONS else None)
+        verify_blob(src/rel, h, links.get(rel))
     p=(src/BOARD_DIR/'partitions.config').read_text()
     require(re.search(r'"Firmware",\s*offset:\s*0x20000,\s*size:\s*0x3B0000,',p,re.I),'wrong flash partition layout')
     b=(src/BOARD_DIR/'board.mk').read_text()
-    for item in ['TPLINK_HWID=0x08400005','TPLINK_HWREV=0x1','TPLINK_HWREVADD=0x5','TPLINK_FLASHLAYOUT=4Mmtk','TPLINK_HVERSION=3']:
+    for item in ['TPLINK_HWID=0x08400005','TPLINK_HWREV=0x283','TPLINK_HWREVADD=0x5','TPLINK_FLASHLAYOUT=4Mmtk','TPLINK_HVERSION=3']:
         require(item in b.splitlines(),f'board mismatch: {item}')
     fw,kr=configs((src/TEMPLATE).read_text(),(src/KERNEL).read_text(),profile)
     (src/'trunk/.config').write_text(fw)
-    (src/KERNEL).write_text(kr)
+    (src/KERNEL_TARGET).write_text(kr)
     # The original script does not propagate a failed make dep.
     path=src/BUILD
     old=path.read_text(); require(old.count('\nmake dep\n')==1,'unexpected build script')
@@ -124,7 +127,7 @@ def prepare(src, profile):
 def inspect_image(data):
     require(512 < len(data) <= MAX,'file too large or too short for Firmware partition')
     require(data[:4] == b'\x03\x00\x00\x00','not TP-Link V3 header')
-    require(struct.unpack_from('>III',data,0x34)==(0x08400005,1,5),'wrong hardware ID/revision; RU rejected')
+    require(struct.unpack_from('>III',data,0x34)==(0x08400005,HWREV,5),'wrong hardware ID/revision; only V5_RU accepted')
     total,ko,kl,ro,rl,bo,bl=struct.unpack_from('>7I',data,0x70)
     require(total==DECLARED,'unexpected declared flash-layout length')
     require(bo==0 and bl==0,'bootloader-containing image rejected')
@@ -133,7 +136,7 @@ def inspect_image(data):
     require(data[0x8c:0x8e]==b'\x55\xaa' and data[0x90]==0xa5,'invalid header markers')
     signed=data[:0x40]+SALT+data[0x50:]
     require(hashlib.md5(signed).digest()==data[0x40:0x50],'TP-Link header checksum mismatch')
-    return {'bytes':len(data),'partition_bytes':MAX,'remaining_bytes':MAX-len(data),'declared_header_length':total,'kernel_offset':ko,'kernel_bytes':kl,'rootfs_offset':ro,'rootfs_bytes':rl,'sha256':hashlib.sha256(data).hexdigest(),'hardware_id':'0x08400005','hardware_revision':'0x1','status':'STATIC_CANDIDATE_NOT_FLASH_APPROVED'}
+    return {'bytes':len(data),'partition_bytes':MAX,'remaining_bytes':MAX-len(data),'declared_header_length':total,'kernel_offset':ko,'kernel_bytes':kl,'rootfs_offset':ro,'rootfs_bytes':rl,'sha256':hashlib.sha256(data).hexdigest(),'hardware_id':'0x08400005','hardware_revision':hex(HWREV),'status':'STATIC_CANDIDATE_NOT_FLASH_APPROVED'}
 
 def verify(src, profile, out):
     trunk=src/'trunk'

@@ -39,6 +39,6 @@ jobs:
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: NOT-FLASH-APPROVED-${{ matrix.profile }}
+          name: NOT-FLASH-APPROVED-V5-RU-${{ matrix.profile }}
           path: output-${{ matrix.profile }}/
           if-no-files-found: error

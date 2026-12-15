@@ -4,7 +4,7 @@
 
 ## Target and decisions
 
-- Exactly TP-Link TL-WR840N V5 (non-RU board profile), MT7628, 4 MiB flash, 2.4 GHz. Confirm actual label/stock image/region before any flashing.
+- Exactly TP-Link TL-WR840N(RU) V5.0 (TL_WR840N-V5_RU board profile, HWREV 0x283), MT7628, 4 MiB flash, 2.4 GHz. Owner-reported label and v0283.0 stock software identify the RU target; exact stock Build and recovery verification remain required. Earlier non-RU (HWREV 0x1) candidates are NOT suitable and must not be flashed.
 - Firmware source: `TW641/padavan-ng` commit `44e2dab65eb2ad78bea78a2adce7040fd8a3d22a` (18 July 2026).
 - Reviewed builder: `TW641/padavan-builder-workflow` commit `e7f0b27663180a364d8f2394c3a52e9268f79df1`; not executed or used as a dependency.
 - CAKE and FQ are experimental alternatives, both include IFB, tc, HTB/TBF, FQ-CoDel and Dropbear. FQ uses HTB (or TBF) for rate shaping; fq_codel alone is not a rate limiter.

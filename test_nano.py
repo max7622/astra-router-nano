@@ -3,12 +3,12 @@ import struct
 import tempfile
 from pathlib import Path
 import unittest
-from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults, blob_hash, verify_blob, BLOBS, PARTITIONS, PARTITION_TARGET
+from nano import BOARD, MAX, DECLARED, SALT, Reject, configs, values, inspect_image, edit, harden_defaults, blob_hash, verify_blob, BLOBS, PARTITIONS, PARTITION_TARGET, KERNEL, KERNEL_TARGET, HWREV
 
 
 def specimen():
     # Synthetic header only: not real firmware, never write it to a device.
-    b=bytearray(2048); b[:4]=b'\x03\0\0\0'; struct.pack_into('>III',b,0x34,0x08400005,1,5)
+    b=bytearray(2048); b[:4]=b'\x03\0\0\0'; struct.pack_into('>III',b,0x34,0x08400005,0x283,5)
     struct.pack_into('>7I',b,0x70,DECLARED,512,256,1024,512,0,0)
     b[0x8c:0x8e]=b'\x55\xaa';b[0x90]=0xa5;b[1024:1028]=b'hsqs'
     return sign(b)
@@ -37,7 +37,7 @@ class Tests(unittest.TestCase):
     def test_valid_structure_only(self):
         self.assertEqual(inspect_image(specimen())['status'],'STATIC_CANDIDATE_NOT_FLASH_APPROVED')
     def test_wrong_revision(self):
-        b=specimen();struct.pack_into('>I',b,0x38,0x283)
+        b=specimen();struct.pack_into('>I',b,0x38,1)
         with self.assertRaises(Reject):inspect_image(sign(b))
     def test_bad_checksum(self):
         b=specimen();b[-1]^=1
@@ -70,7 +70,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.count('{ "hw_nat_mode", "2" }'),2)
         self.assertIn('{ "upnp_enable_x", "0" }',result)
         with self.assertRaises(Reject):harden_defaults(text.replace('"fw_enable_x", "1"','"fw_enable_x", "0"'))
-    def test_reject_ru(self):
-        with self.assertRaises(Reject):configs('CONFIG_FIRMWARE_PRODUCT_ID="TL_WR840N-V5_RU"','', 'cake')
+    def test_reject_non_ru(self):
+        t='CONFIG_VENDOR=TPLINK\nCONFIG_PRODUCT=MT7628\nCONFIG_FIRMWARE_PRODUCT_ID="TL_WR840N-V5"\nCONFIG_FIRMWARE_WIFI2_DRIVER=4.0\n'
+        with self.assertRaises(Reject):configs(t,'', 'cake')
+    def test_ru_header_metadata(self):
+        self.assertEqual(HWREV,0x283)
+        self.assertEqual(inspect_image(specimen())['hardware_revision'],'0x283')
+    def test_pinned_ru_kernel_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp); link=src/KERNEL; target=src/KERNEL_TARGET
+            link.parent.mkdir(parents=True); target.parent.mkdir(parents=True)
+            target.write_bytes(b'fixture')
+            link.symlink_to('../TL_WR840N-V5/kernel-3.4.x.config')
+            verify_blob(link,BLOBS[KERNEL],'../TL_WR840N-V5/kernel-3.4.x.config')
+            target_hash=blob_hash(target); verify_blob(target,target_hash)
+            target.write_bytes(b'modified')
+            with self.assertRaises(Reject):verify_blob(target,target_hash)
 
 if __name__=='__main__':unittest.main()
